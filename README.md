@@ -74,14 +74,16 @@ rsa_oaep_anamorphic/
 ├── requirements.txt
 ├── README.md
 ├── src/
-│   ├── rsa_core.py
+│   ├── __init__.py
+│   ├── anamorphic_rsa_oaep.py
+│   ├── benchmark.py
 │   ├── oaep.py
 │   ├── prf.py
-│   ├── anamorphic_rsa_oaep.py
-│   └── benchmark.py
+│   └── rsa_core.py
 └── tests/
-    ├── test_normal_mode.py
+    ├── conftest.py
     ├── test_anamorphic_mode.py
+    ├── test_normal_mode.py
     └── test_robustness.py
 ```
 
