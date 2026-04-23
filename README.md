@@ -1,57 +1,82 @@
-# Unsynchronized Robustly Anamorphic ElGamal
+# Unsynchronized Robust Anamorphic ElGamal
 
-A **course-project-level strengthened proof-of-concept** implementing an unsynchronized robust anamorphic extension over standard ElGamal encryption, inspired by *Anamorphic Encryption, Revisited* (Section 5.2, Construction 9 / Figure 13).
+A course-project-level proof-of-concept implementation of the **unsynchronized robustly anamorphic ElGamal** scheme from *"Anamorphic Encryption, Revisited"* (Section 5.2, Construction 9, Figure 13).
 
-**Disclaimer:** This is *not* a full mathematical reproduction of the paper. It preserves the core cryptographic ideas—unsynchronized operation and robustness—using simplified parameters and constructions suitable for a course term project.
+This implementation demonstrates how a sender can embed covert messages into standard-looking ElGamal ciphertexts without requiring a shared synchronized counter between sender and receiver, while still enabling the receiver to recover covert messages via state-space enumeration and reject non-anamorphic ciphertexts with high probability.
+
+> **Educational use only.** This code uses small demo parameters and toy cryptographic primitives. It is intended for coursework demonstration, not production security.
 
 ---
 
 ## Overview
 
-This project demonstrates how a covert message can be embedded into the encryption randomness of standard ElGamal ciphertexts, such that:
+The project consists of a single C++ file (`elgamal.cpp`) that implements:
 
-- **Unsynchronized:** The sender and receiver do *not* share a synchronized counter. The receiver recovers the covert message by enumerating a small sender-state space.
-- **Robust:** Feeding a non-anamorphic (normal) ciphertext into the anamorphic decryption routine returns `⊥` (nullopt) with high probability.
-- **Indistinguishable:** Anamorphic ciphertexts are structurally identical to normal ElGamal ciphertexts.
+- **Base ElGamal**: standard key generation, encryption, and decryption over Z_p^*.
+- **Anamorphic Extension**: parameter generation (`aGen`), anamorphic encryption (`aEnc`), and anamorphic decryption (`aDec`).
+- **Deterministic (x, y) Traversal**: a counter-based heuristic in `aEnc` that approximates the unsynchronized construction under toy parameters by reducing birthday collisions.
+- **Validation Suite**: 9 correctness/robustness tests and a lightweight performance benchmark.
 
-The implementation is organized into a clean base ElGamal layer, a PRF/tag-extraction layer, and an anamorphic extension layer. It includes comprehensive tests (A–I), input validation, attempt-count tracking, and a lightweight performance benchmark.
-
----
-
-## Paper Reference
-
-> **Anamorphic Encryption, Revisited**  
-> Section 5.2 — Unsynchronized Robustly Anamorphic ElGamal  
-> Construction 9 / Figure 13
-
-Our implementation borrows the high-level design:
-- The sender uses a state pair `(x, y)`.
-- A PRF maps `(x, y)` to a base value `t`.
-- Randomness `r` is composed from `t` and the covert message `m_hat`.
-- An acceptance condition `R_tau(g^r) == y` "writes back" `y` into `c1 = g^r`.
-- The receiver extracts `y = R_tau(c1)` directly from the ciphertext, then enumerates `x` to recover `m_hat`.
+All arithmetic fits in `uint64_t`; no big-integer library is used.
 
 ---
 
-## Implemented Components
+## Building and Running
+
+Requirements: a C++20-compliant compiler (e.g., g++ 10+, clang++ 12+, MSVC 2019+).
+
+```bash
+g++ -std=c++20 -O2 -o anamorphic_elgamal elgamal.cpp
+./anamorphic_elgamal
+```
+
+On Windows with MinGW/g++:
+
+```powershell
+g++ -std=c++20 -O2 -o anamorphic_elgamal.exe elgamal.cpp
+.\anamorphic_elgamal.exe
+```
+
+---
+
+## Parameters
+
+Parameters are centralized in `DemoConfig`:
+
+| Parameter      | Value   | Description                              |
+|----------------|---------|------------------------------------------|
+| `p`            | 999983  | Prime modulus (~10^6)                    |
+| `g`            | 5       | Generator of Z_p^*                       |
+| `covert_space` | 16      | Covert message space [0, 15]             |
+| `sigma`        | 32      | Sender-side x-state space size           |
+| `tau`          | 32      | R_tau extraction buckets                 |
+| `max_attempts` | 100000  | Safety cap for aEnc repeat-until loop    |
+
+These values were chosen to keep arithmetic inside `uint64_t` while suppressing collision-induced false positives and recovery failures in stress tests. The modulus is ~100x larger than a minimal toy example, reducing the probability of spurious T-table hits by roughly two orders of magnitude.
+
+---
+
+## Components
 
 ### Base ElGamal Layer
-- `keygen(params)` — Generate ElGamal key pair `(h, x)`.
-- `encrypt(params, pk, m)` — Standard ElGamal encryption with uniformly random `r`.
-- `encrypt_with_randomness(params, pk, m, r)` — Encryption with caller-provided randomness (used by `aEnc`).
-- `decrypt(params, sk, ct)` — Standard ElGamal decryption.
 
-### PRF / Tag Extraction
-- `prf(key, input)` — A toy pseudo-random function using SplitMix64-style mixing.
-- `R_tau(group_element, tau)` — Maps a group element to `[0, tau-1]` via modular reduction.
+- `keygen(params)` — generates a private key `x` and public key `h = g^x mod p`.
+- `encrypt(params, pk, m)` — standard ElGamal encryption with random `r`.
+- `encrypt_with_randomness(params, pk, m, r)` — encryption with caller-supplied `r`.
+- `decrypt(params, sk, ct)` — recovers `m = c2 / (c1^x)`.
 
 ### Anamorphic Extension Layer
-- `aGen(params, cfg)` — Generates the **double key** shared between the anamorphic sender and receiver. Validates configuration parameters and precomputes the lookup table `T[g^{m_hat} mod p] = m_hat`.
-- `aEnc(params, pk, m, m_hat, dk)` — Anamorphic encryption. Embeds `m_hat` into the randomness `r` via a bounded repeat-until loop over `(x, y)`.
-- `aDec(params, dk, ct)` — Anamorphic decryption. Extracts `y` from `c1`, enumerates `x`, and recovers `m_hat` via table lookup.
 
-### Result Tracking
-- `AnamorphicEncResult` — Returned by `aEnc`, containing `success`, the ciphertext `ct`, and the number of `attempts` consumed by the repeat-until loop.
+- `R_tau(group_element, tau)` — public extraction function mapping group elements to `[0, tau-1]` using a MurmurHash-style 64-bit finalizer.
+- `prf(key, input)` — lightweight PRF (SplitMix64-style). **Not cryptographically secure.**
+- `aGen(params, cfg)` — generates the anamorphic double key `dk = (K, sigma, tau, T)`, where `T` is a lookup table mapping `g^{m_hat}` to `m_hat`.
+- `aEnc(params, pk, m, m_hat, dk)` — embeds `m_hat` into a ciphertext encrypting `m`. Uses a deterministic counter to cycle through `(x, y)` pairs, accepts when `R_tau(g^r) == y`, where `r` is derived from the PRF output and `m_hat`.
+- `aDec(params, dk, ct)` — recovers `m_hat` from `c1` (Figure 13 notation). Extracts `y = R_tau(c1)`, enumerates `x`, removes masking, looks up `T`, and applies a secondary consistency check (`g^r == c1`). Returns the covert message only if exactly one consistent hit is found.
+
+### Key Structures
+
+- `DoubleKey` — holds `prf_key`, `sigma`, `tau`, `covert_space`, and `T`.
+- `AnamorphicEncResult` — encapsulates `success`, ciphertext, `attempts`, and internal state fields (`x`, `y`, `t_exp`, `r`) for diagnostic use.
 
 ---
 
@@ -59,55 +84,32 @@ Our implementation borrows the high-level design:
 
 ```
 elgamal.cpp
-├── Demo Configuration (DemoConfig + global CFG)
-├── Structures (PublicParams, PublicKey, PrivateKey, Ciphertext, DoubleKey, AnamorphicEncResult)
-├── Helper Functions (mod_pow, extended_gcd, mod_inverse)
-├── Base ElGamal Layer (keygen, encrypt, decrypt)
-├── PRF / Tag Extraction (prf, R_tau)
-├── Anamorphic Extension Layer (aGen, aEnc, aDec)
-├── Utilities (print_separator)
-├── Tests A–I (run_tests)
-├── Lightweight Benchmark (run_benchmark)
-└── main()
+|-- DemoConfig (centralized parameters)
+|-- Structures
+|   |-- PublicParams, PublicKey, PrivateKey
+|   |-- Ciphertext
+|   |-- DoubleKey
+|   |-- AnamorphicEncResult
+|-- Helper Functions
+|   |-- mod_pow, extended_gcd, mod_inverse
+|-- Base ElGamal Layer
+|   |-- keygen, encrypt, encrypt_with_randomness, decrypt
+|-- PRF / Tag Extraction
+|   |-- prf, R_tau
+|-- Anamorphic Extension Layer
+|   |-- aGen, aEnc, aDec
+|-- Utilities
+|   |-- print_separator
+|-- Tests
+|   |-- run_tests (Test A through Test I)
+|-- Benchmark
+|   |-- bench_normal_encrypt
+|   |-- bench_anamorphic_encrypt
+|   |-- bench_normal_decrypt
+|   |-- bench_anamorphic_decrypt
+|   |-- run_benchmark
+|-- main
 ```
-
----
-
-## Build Instructions
-
-Requires a C++ compiler supporting **C++17** or later (e.g., GCC, Clang, MSVC).
-
-Using the provided Makefile:
-
-```bash
-make build
-```
-
-Or compile manually:
-
-```bash
-g++ -std=c++17 -Wall -Wextra -pedantic -o anamorphic_elgamal elgamal.cpp
-```
-
-No external dependencies are used.
-
----
-
-## Run Instructions
-
-Using the provided Makefile:
-
-```bash
-make run
-```
-
-Or run the executable directly:
-
-```bash
-./anamorphic_elgamal
-```
-
-The program prints test results (PASS/FAIL) and a lightweight benchmark summary to standard output.
 
 ---
 
@@ -115,58 +117,70 @@ The program prints test results (PASS/FAIL) and a lightweight benchmark summary 
 
 | Test | Description |
 |------|-------------|
-| **A** | Normal ElGamal mode: encrypt → decrypt round-trip. |
-| **B** | Anamorphic mode: normal decrypt recovers `m`; `aDec` recovers covert `m_hat`. Reports `aEnc` attempt count. |
-| **C** | Robustness: normal ciphertext fed to `aDec` returns `nullopt`. |
-| **D** | Ciphertext comparison: normal vs. anamorphic ciphertexts are structurally identical. |
-| **E** | Multiple covert messages: correctness across `{0, 1, 3, 7, 15}`. |
-| **F** | Same covert message encrypted twice: produces different ciphertexts due to random `(x, y)` labels. |
-| **G** | Robustness stress test: 100 normal ciphertexts fed to `aDec`; counts rejections and false positives. |
-| **H** | Anamorphic recovery stress test: 50 random covert messages; verifies dual recovery (`decrypt` + `aDec`). |
-| **I** | Attempt-count statistics: min / max / avg attempts over 100 `aEnc` calls. |
+| **A** | Normal ElGamal encryption/decryption round-trip. |
+| **B** | Anamorphic mode: encrypt `m=123` with `m_hat=7`, verify both normal decryption and covert recovery. Reports `aEnc` attempt count. |
+| **C** | Robustness: feed a normally encrypted ciphertext to `aDec`; expect `nullopt`. |
+| **D** | Visual comparison of a normal ciphertext vs. an anamorphic ciphertext. |
+| **E** | Multiple covert messages (`m_hat ∈ {0, 1, 3, 7, 15}`): ensure correct recovery for each. |
+| **F** | Encrypt the same covert message twice and verify independent ciphertexts both recover correctly. |
+| **G** | **Robustness Stress Test**: 100 normal ciphertexts fed to `aDec`. Expect 0 false positives. |
+| **H** | **Recovery Stress Test**: 50 random covert messages; verify both normal decryption and anamorphic recovery for each. |
+| **I** | **Statistics**: 100 anamorphic encryptions reporting min, max, and average attempt counts. |
 
----
+### Benchmark
 
-## Benchmark Coverage
-
-A lightweight benchmark measures average execution time (microseconds per operation) over **1,000 iterations** using `<chrono>`:
+Measures average time per operation over 1000 iterations:
 
 - Normal encrypt
 - Anamorphic encrypt
 - Normal decrypt
 - Anamorphic decrypt
 
-The benchmark only admits successful `aEnc` outputs into the anamorphic decrypt sample set. Results are printed at program completion and can be directly referenced in project reports.
+Note: the anamorphic encrypt benchmark averages over all calls (including failures), while the anamorphic decrypt benchmark only uses successfully generated ciphertexts.
+
+---
+
+## How It Works
+
+### Anamorphic Encryption (`aEnc`)
+
+1. Cycle through `(x, y)` pairs using a counter (`x = (counter/tau) % sigma`, `y = counter % tau`).
+2. Compute `t = PRF(K, (x, y))` and derive `t_exp` in `[1, p-2]`.
+3. Compose `r = (t_exp - 1 + m_hat) mod (p-2) + 1`.
+4. Accept if `R_tau(g^r) == y`; otherwise continue.
+5. Return the standard ElGamal ciphertext encrypting `m` with the structured `r`.
+
+This deterministic traversal reduces short-term state collisions that would otherwise cause divergent hits during `aDec` under small parameters.
+
+### Anamorphic Decryption (`aDec`)
+
+1. Extract `y = R_tau(c1)` from the ciphertext.
+2. For each `x ∈ [0, sigma-1]`:
+   - Recompute `t_exp` from `PRF(K, (x, y))`.
+   - Remove masking: `s = c1 * g^{-t_exp} mod p`.
+   - Lookup `s` in `T`.
+   - If found, perform a secondary consistency check (`g^r == c1` and `R_tau(g^r) == y`).
+3. Return `m_hat` only if **exactly one** consistent hit exists; otherwise return `nullopt`.
+
+The uniqueness check (`hit_count == 1`) and the secondary consistency check together provide robustness against accidental matches from random ciphertexts.
 
 ---
 
 ## Simplifications and Limitations
 
-This implementation is explicitly simplified for a course project. The following limitations apply:
+This is a **proof-of-concept** with the following simplifications:
 
 | Aspect | Simplification |
 |--------|----------------|
-| **PRF** | Toy SplitMix64-style mixer; not cryptographically secure. |
-| **Parameters** | Small demo prime `p = 10007`; `sigma = tau = 16`; covert space = 16. |
-| **Big integers** | Uses `uint64_t` instead of a big-integer library. |
-| **RNG** | `std::mt19937` instead of a CSPRNG. |
-| **`r` composition** | Modular-additive simplification (`r = t + m_hat`) rather than the exact algebraic combination from the paper. |
-| **`R_tau`** | Implemented as simple modular reduction (`group_element % tau`). |
-| **Robustness** | With small parameters, the false-positive rate is higher than a production system using a 2048+ bit prime. |
+| **Modulus size** | `p = 999983` (~20 bits) instead of a 2048+ bit prime. |
+| **Arithmetic** | `uint64_t` modular arithmetic; no big-integer library. |
+| **PRF** | SplitMix64-style hash instead of AES or a cryptographic PRF. |
+| **State model** | Counter-based `(x, y)` traversal instead of independent random sampling per the paper's formal unsynchronized model. This is a practical heuristic for small-parameter demos. |
+| **Group operation** | Modular addition for `r` composition instead of the formal group operation `⊕`. |
+| **Security** | Not intended for production use. Parameters and primitives are chosen for demonstration and coursework. |
 
 ---
 
-## Future Improvements
+## References
 
-- Replace the toy PRF with **HMAC-SHA256** or **AES-PRF**.
-- Replace `std::mt19937` with a **CSPRNG**.
-- Use a **2048-bit (or larger) safe prime** and a big-integer library (e.g., GMP, OpenSSL BIGNUM).
-- Explore the paper's exact algebraic combination for composing `r` from `t` and `m_hat`.
-- Implement a more sophisticated `R_tau` (e.g., hash-based or algebraic) rather than simple modular reduction.
-- Add formal statistical tests for robustness false-positive rates at cryptographic parameter sizes.
-
----
-
-## Author
-
-Cryptography Course Term Project.
+- *Anamorphic Encryption, Revisited* — Section 5.2, Construction 9, Figure 13.

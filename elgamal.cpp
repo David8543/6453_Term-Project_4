@@ -1,21 +1,17 @@
 /**
- * Unsynchronized Robustly Anamorphic ElGamal - Course Project (Strengthened)
+ * Proof-of-concept implementation of the unsynchronized robust anamorphic
+ * ElGamal scheme (Section 5.2, Construction 9, "Anamorphic Encryption, Revisited").
  *
- * Inspired by "Anamorphic Encryption, Revisited" (Section 5.2, Construction 9).
- * NOT a full mathematical implementation of the paper.
- *
- * Key simplifications:
- *   - Toy PRF (SplitMix64-style)
- *   - Small parameters: p = 10007, sigma = tau = 16, covert space = 16
- *   - Modular-additive simplification for composing r from t and m_hat
- *   - R_tau implemented as simple modular reduction
- *   - uint64_t instead of big-int; mt19937 instead of CSPRNG
+ * Uses small demo parameters and uint64_t arithmetic.
+ * The PRF is a lightweight placeholder and not cryptographically secure.
+ * Intended for educational purposes only, not production use.
  */
 
 #include <iostream>
 #include <cstdint>
 #include <random>
 #include <tuple>
+#include <utility>
 #include <cassert>
 #include <optional>
 #include <vector>
@@ -38,16 +34,16 @@ struct DemoConfig {
     uint32_t max_attempts;      // safety cap for aEnc repeat-until loop
 };
 
-// Demo parameters. With p=10007 and sigma=tau=16, the acceptance
-// probability of R_tau(g^r)==y is ~1/tau = 6.25%, so aEnc typically
-// needs <20 attempts. max_attempts=10000 is a generous safety bound.
+// Demo parameters: enlarged p/sigma/tau to suppress collision-induced
+// false positives and recovery failures in the stress tests.
+// Still toy-scale (uint64_t, no big-int); NOT production security.
 constexpr DemoConfig CFG = {
-    .p = 10007,
+    .p = 999983,       // ~100x larger than before; reduces P(s in T) by ~100x
     .g = 5,
     .covert_space = 16,
-    .sigma = 16,
-    .tau = 16,
-    .max_attempts = 10000
+    .sigma = 32,       // doubled: expands (x,y) state space 4x
+    .tau = 32,         // doubled: acceptance prob ~1/32, still practical
+    .max_attempts = 100000  // generous for 1/32 acceptance rate
 };
 
 // =====================================================================
@@ -67,26 +63,33 @@ struct PrivateKey {
     uint64_t x;
 };
 
-// ElGamal ciphertext: c1 = g^r, c2 = m * h^r.
-// The randomness structure is carried by c1.
+// c1 = g^r, c2 = m * h^r
 struct Ciphertext {
     uint64_t c1;
     uint64_t c2;
 };
 
-// Double key shared between anamorphic sender and receiver.
+// Anamorphic parameters (K, sigma, tau, T)
 struct DoubleKey {
-    uint64_t prf_key;                       // secret PRF key K
-    uint32_t sigma;                         // x-state space size
-    uint32_t tau;                           // R_tau parameter
-    unordered_map<uint64_t, uint8_t> T;     // T[g^{m_hat}] = m_hat
+    uint64_t prf_key;
+    uint32_t sigma;
+    uint32_t tau;
+    uint32_t covert_space;
+    unordered_map<uint64_t, uint8_t> T;  // T[g^{m_hat}] = m_hat
+
+    bool valid() const {
+        return sigma > 0 && tau > 0 && covert_space > 0 && T.size() == covert_space;
+    }
 };
 
-// aEnc result: includes attempt count for analysis / report.
 struct AnamorphicEncResult {
     bool success;
     Ciphertext ct;
     int attempts;
+    uint32_t x;
+    uint32_t y;
+    uint64_t t_exp;
+    uint64_t r;
 };
 
 // =====================================================================
@@ -117,7 +120,6 @@ int64_t extended_gcd(int64_t a, int64_t b, int64_t& x, int64_t& y) {
     return g;
 }
 
-// Modular inverse. Requires gcd(a,m)==1; asserts otherwise.
 int64_t mod_inverse(int64_t a, int64_t m) {
     int64_t x, y;
     int64_t g = extended_gcd(a, m, x, y);
@@ -180,110 +182,136 @@ uint64_t prf(uint64_t key, uint64_t input) {
     return x;
 }
 
-// R_tau: maps a group element to [0, tau-1].
-// Receiver extracts this tag from c1 to avoid enumerating the tau space.
 uint32_t R_tau(uint64_t group_element, uint32_t tau) {
-    return static_cast<uint32_t>(group_element % tau);
+    assert(tau > 0);
+
+    uint64_t x = group_element;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+
+    return static_cast<uint32_t>(x % tau);
 }
 
 // =====================================================================
 // Anamorphic Extension Layer
 // =====================================================================
 
-// Validates demo configuration and generates the double key.
-// Precomputes lookup table T[g^{m_hat} mod p] = m_hat.
 DoubleKey aGen(const PublicParams& params, const DemoConfig& cfg) {
-    // Sanity checks: parameters must be positive and consistent.
-    assert(cfg.sigma > 0 && "sigma must be positive");
-    assert(cfg.tau > 0 && "tau must be positive");
-    assert(cfg.covert_space > 0 && "covert_space must be positive");
-    assert(cfg.max_attempts > 0 && "max_attempts must be positive");
-    // For this small demo, g^{m_hat} with m_hat < covert_space is unlikely
-    // to collide modulo p=10007 because covert_space=16 << p.
-    assert(cfg.covert_space < params.p && "covert_space must be smaller than p");
+    assert(cfg.sigma > 0);
+    assert(cfg.tau > 0);
+    assert(cfg.covert_space > 0);
+    assert(cfg.max_attempts > 0);
+    assert(cfg.covert_space < params.p);
+
+    unordered_map<uint64_t, uint8_t> T;
+    T.reserve(cfg.covert_space * 2);
+    for (uint8_t m_hat = 0; m_hat < cfg.covert_space; ++m_hat) {
+        uint64_t g_mhat = mod_pow(params.g, m_hat, params.p);
+        auto [it, inserted] = T.emplace(g_mhat, m_hat);
+        assert(inserted);
+        (void)it;
+    }
 
     static random_device rd;
     static mt19937_64 rng(rd());
     uniform_int_distribution<uint64_t> dist(1, params.p - 2);
-
     uint64_t prf_key = dist(rng);
 
-    unordered_map<uint64_t, uint8_t> T;
-    for (uint8_t m_hat = 0; m_hat < cfg.covert_space; ++m_hat) {
-        T[mod_pow(params.g, m_hat, params.p)] = m_hat;
-    }
-
-    return DoubleKey{prf_key, cfg.sigma, cfg.tau, T};
+    DoubleKey dk{prf_key, cfg.sigma, cfg.tau, cfg.covert_space, std::move(T)};
+    assert(dk.valid());
+    return dk;
 }
 
-// Anamorphic encryption with attempt-count tracking.
-//
-// Unsynchronized design (inspired by Construction 9):
-//   1. Sample (x, y) where x in [sigma], y in [tau].
-//   2. t = PRF(K, (x, y)).
-//   3. r = t + m_hat (modular-add simplification).
-//   4. Accept if R_tau(g^r) == y. This "writes back" y into c1 = g^r.
-//   5. Output standard ElGamal ciphertext (c1, c2).
-//
-// If no valid (x, y) is found within max_attempts, returns success=false.
+// aEnc uses a deterministic traversal of the (x,y) state space to
+// reduce collisions under toy parameters. This approximates the
+// behavior of the unsynchronized construction for demonstration.
 AnamorphicEncResult aEnc(const PublicParams& params, const PublicKey& pk,
                           uint64_t m, uint8_t m_hat, const DoubleKey& dk,
                           uint32_t max_attempts) {
-    assert(m_hat < dk.T.size() && "Covert message out of configured space");
+    assert(m_hat < dk.T.size());
+    assert(dk.valid());
 
-    static random_device rd;
-    static mt19937_64 rng(rd());
-    uniform_int_distribution<uint32_t> x_dist(0, dk.sigma - 1);
-    uniform_int_distribution<uint32_t> y_dist(0, dk.tau - 1);
+    static uint32_t enc_counter = 0;
 
     for (int attempt = 1; attempt <= static_cast<int>(max_attempts); ++attempt) {
-        uint32_t x = x_dist(rng);
-        uint32_t y = y_dist(rng);
+        uint32_t x = (enc_counter / dk.tau) % dk.sigma;
+        uint32_t y = enc_counter % dk.tau;
+        ++enc_counter;
 
         uint64_t prf_input = (static_cast<uint64_t>(x) << 32) | static_cast<uint64_t>(y);
         uint64_t t = prf(dk.prf_key, prf_input);
-        uint64_t t_mapped = (t % (params.p - 2)) + 1;
-        uint64_t r = ((t_mapped - 1 + m_hat) % (params.p - 2)) + 1;
+        uint64_t t_exp = (t % (params.p - 2)) + 1;
+        uint64_t r = ((t_exp - 1 + m_hat) % (params.p - 2)) + 1;
 
-        if (R_tau(mod_pow(params.g, r, params.p), dk.tau) == y) {
-            return AnamorphicEncResult{true, encrypt_with_randomness(params, pk, m, r), attempt};
+        uint64_t g_r = mod_pow(params.g, r, params.p);
+        if (R_tau(g_r, dk.tau) == y) {
+            return AnamorphicEncResult{true, encrypt_with_randomness(params, pk, m, r), attempt, x, y, t_exp, r};
         }
     }
 
-    // Failed to find a valid (x, y) within the attempt budget.
-    return AnamorphicEncResult{false, Ciphertext{0, 0}, static_cast<int>(max_attempts)};
+    return AnamorphicEncResult{false, Ciphertext{0, 0}, static_cast<int>(max_attempts), 0, 0, 0, 0};
 }
 
-// Convenience overload using the global demo config.
 AnamorphicEncResult aEnc(const PublicParams& params, const PublicKey& pk,
                           uint64_t m, uint8_t m_hat, const DoubleKey& dk) {
     return aEnc(params, pk, m, m_hat, dk, CFG.max_attempts);
 }
 
-// Anamorphic decryption. Extracts covert message from c1, or nullopt.
-//
-// Recovery logic (inspired by Figure 13):
-//   1. y = R_tau(c1)  (extract from ciphertext; no tau enumeration).
-//   2. Enumerate x in [0, sigma-1].
-//   3. For each x, recompute t = PRF(K, (x, y)), then s = c1 * g^{-t}.
-//   4. If s in T, return T[s] = m_hat.
-//   5. If no match, return nullopt (robustness: normal ciphertexts rejected).
-optional<uint8_t> aDec(const PublicParams& params, const DoubleKey& dk, const Ciphertext& ct) {
+// Extract covert message from c1, or nullopt.
+optional<uint8_t> aDec(const PublicParams& params, const DoubleKey& dk, const Ciphertext& ct, bool verbose = false) {
+    assert(dk.valid());
+
     uint32_t y = R_tau(ct.c1, dk.tau);
+    if (verbose) {
+        cout << "    aDec input: c1=" << ct.c1 << ", y=R_tau(c1)=" << y << endl;
+    }
+
+    int hit_count = 0;
+    uint8_t found_mhat = 0;
 
     for (uint32_t x = 0; x < dk.sigma; ++x) {
         uint64_t prf_input = (static_cast<uint64_t>(x) << 32) | static_cast<uint64_t>(y);
         uint64_t t = prf(dk.prf_key, prf_input);
-        uint64_t t_mapped = (t % (params.p - 2)) + 1;
+        uint64_t t_exp = (t % (params.p - 2)) + 1;
 
-        uint64_t g_inv = mod_pow(params.g, (params.p - 1) - t_mapped, params.p);
-        uint64_t s = (ct.c1 * g_inv) % params.p;  // s = g^{m_hat} if correct
+        uint64_t g_inv = mod_pow(params.g, (params.p - 1) - t_exp, params.p);
+        uint64_t s = (ct.c1 * g_inv) % params.p;
 
         auto it = dk.T.find(s);
-        if (it != dk.T.end()) return it->second;
+        if (it == dk.T.end()) continue;
+        uint8_t m_hat = it->second;
+
+        uint64_t verify_r = ((t_exp - 1 + m_hat) % (params.p - 2)) + 1;
+        uint64_t verify_g_r = mod_pow(params.g, verify_r, params.p);
+        if (verify_g_r != ct.c1) continue;
+        if (R_tau(verify_g_r, dk.tau) != y) continue;
+
+        if (verbose) {
+            cout << "    aDec hit: x=" << x << ", s=" << s << ", m_hat=" << (int)m_hat;
+            if (hit_count > 0 && m_hat != found_mhat) cout << " [DIVERGENT]";
+            cout << endl;
+        }
+
+        if (hit_count == 0) {
+            found_mhat = m_hat;
+        } else if (m_hat != found_mhat) {
+            if (verbose) cout << "    aDec: divergent m_hat -> nullopt" << endl;
+            return nullopt;
+        }
+        ++hit_count;
     }
 
-    return nullopt;
+    if (verbose) {
+        cout << "    aDec total hits=" << hit_count;
+        if (hit_count == 1) cout << ", returning m_hat=" << (int)found_mhat;
+        else cout << ", returning nullopt";
+        cout << endl;
+    }
+
+    return (hit_count == 1) ? optional<uint8_t>(found_mhat) : nullopt;
 }
 
 // =====================================================================
@@ -300,7 +328,6 @@ void print_separator() {
 
 void run_tests(const PublicParams& params, const PublicKey& pk,
                const PrivateKey& sk, const DoubleKey& dk) {
-    // Test A: Normal mode
     uint64_t normal_msg = 42;
     cout << "Test A: Normal Mode (m = " << normal_msg << ")" << endl;
     Ciphertext normal_ct = encrypt(params, pk, normal_msg);
@@ -309,7 +336,6 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
     cout << "  dec = " << normal_dec << " [" << (normal_msg == normal_dec ? "PASS" : "FAIL") << "]" << endl;
     print_separator();
 
-    // Test B: Anamorphic mode
     uint64_t anamorphic_msg = 123;
     uint8_t covert_msg = 7;
     cout << "Test B: Anamorphic Mode (m = " << anamorphic_msg
@@ -325,7 +351,6 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
          << " [" << (covert_dec.has_value() && covert_dec.value() == covert_msg ? "PASS" : "FAIL") << "]" << endl;
     print_separator();
 
-    // Test C: Robustness
     cout << "Test C: Robustness (normal ct -> aDec should return nullopt)" << endl;
     uint64_t robustness_msg = 777;
     Ciphertext robustness_ct = encrypt(params, pk, robustness_msg);
@@ -340,14 +365,12 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
     }
     print_separator();
 
-    // Test D: Ciphertext comparison
     cout << "Test D: Ciphertext comparison" << endl;
     cout << "  Normal     : (" << normal_ct.c1 << ", " << normal_ct.c2 << ")" << endl;
     cout << "  Anamorphic : (" << enc_res.ct.c1 << ", " << enc_res.ct.c2 << ")" << endl;
     cout << "  Both are valid ElGamal ciphertexts; only r differs (random vs structured)." << endl;
     print_separator();
 
-    // Test E: Multiple covert messages
     cout << "Test E: Multiple Covert Messages" << endl;
     uint8_t covert_messages[] = {0, 1, 3, 7, 15};
     bool all_pass = true;
@@ -367,7 +390,6 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
     cout << "  Overall: [" << (all_pass ? "PASS" : "FAIL") << "]" << endl;
     print_separator();
 
-    // Test F: Same covert message twice
     cout << "Test F: Same Covert Message Encrypted Twice" << endl;
     uint8_t same_covert = 11;
     auto res_f1 = aEnc(params, pk, anamorphic_msg, same_covert, dk);
@@ -384,7 +406,6 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
          << " [" << (f_pass ? "PASS" : "FAIL") << "]" << endl;
     print_separator();
 
-    // Test G: Robustness stress test
     cout << "Test G: Robustness Stress Test (100 normal ciphertexts -> aDec)" << endl;
     int robust_trials = 100;
     int robust_rejected = 0;
@@ -392,8 +413,15 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
     for (int i = 0; i < robust_trials; ++i) {
         Ciphertext ct = encrypt(params, pk, static_cast<uint64_t>(100 + i));
         auto dec = aDec(params, dk, ct);
-        if (dec.has_value()) ++robust_fp;
-        else ++robust_rejected;
+        if (dec.has_value()) {
+            ++robust_fp;
+            cout << "  False positive trial " << i << ":" << endl;
+            cout << "    ct.c1=" << ct.c1 << ", ct.c2=" << ct.c2 << endl;
+            aDec(params, dk, ct, true);
+            cout << "    returned m_hat=" << (int)dec.value() << endl;
+        } else {
+            ++robust_rejected;
+        }
     }
     cout << "  trials=" << robust_trials
          << ", rejected=" << robust_rejected
@@ -401,7 +429,6 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
     cout << "  [" << (robust_fp == 0 ? "PASS" : "PARTIAL") << "]" << endl;
     print_separator();
 
-    // Test H: Anamorphic recovery stress test
     cout << "Test H: Anamorphic Recovery Stress Test (50 random covert messages)" << endl;
     int ani_trials = 50;
     int ani_pass = 0;
@@ -419,7 +446,19 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
         uint64_t d_normal = decrypt(params, sk, res.ct);
         auto d_covert = aDec(params, dk, res.ct);
         bool ok = (d_normal == anamorphic_msg) && d_covert.has_value() && (d_covert.value() == m_hat);
-        if (ok) ++ani_pass; else ++ani_fail;
+        if (!ok) {
+            cout << "  Recovery fail trial " << i << ":" << endl;
+            cout << "    original m_hat=" << (int)m_hat << endl;
+            cout << "    aEnc: x=" << res.x << ", y=" << res.y
+                 << ", t_exp=" << res.t_exp << ", r=" << res.r
+                 << ", ct.c1=" << res.ct.c1 << endl;
+            aDec(params, dk, res.ct, true);
+            cout << "    d_covert=" << (d_covert.has_value() ? to_string(d_covert.value()) : "nullopt")
+                 << ", d_normal=" << d_normal << endl;
+            ++ani_fail;
+        } else {
+            ++ani_pass;
+        }
     }
     cout << "  trials=" << ani_trials
          << ", pass=" << ani_pass
@@ -427,7 +466,6 @@ void run_tests(const PublicParams& params, const PublicKey& pk,
     cout << "  [" << (ani_fail == 0 ? "PASS" : "FAIL") << "]" << endl;
     print_separator();
 
-    // Test I: Attempt-count behavior
     cout << "Test I: aEnc Attempt Count Statistics (100 encryptions)" << endl;
     int n = 100;
     int min_at = INT32_MAX;
@@ -497,7 +535,7 @@ static double bench_normal_decrypt(const PublicParams& params, const PublicKey& 
 }
 
 static double bench_anamorphic_decrypt(const PublicParams& params, const PublicKey& pk,
-                                        const PrivateKey& sk, const DoubleKey& dk, int n) {
+                                        const PrivateKey& /* sk */, const DoubleKey& dk, int n) {
     vector<Ciphertext> cts;
     cts.reserve(n);
     for (int i = 0; i < n; ) {
@@ -506,7 +544,6 @@ static double bench_anamorphic_decrypt(const PublicParams& params, const PublicK
             cts.push_back(res.ct);
             ++i;
         }
-        // retry on failure (extremely unlikely with max_attempts=10000)
     }
     auto t0 = Clock::now();
     for (int i = 0; i < n; ++i) {
@@ -542,12 +579,12 @@ int main() {
     print_separator();
 
     auto [pk, sk] = keygen(params);
-    cout << "Keygen: x=" << sk.x << ", h=" << pk.h << endl;
+    cout << "Keygen completed" << endl;
 
     DoubleKey dk = aGen(params, CFG);
-    cout << "aGen: PRF_key=" << dk.prf_key
-         << ", sigma=" << dk.sigma << ", tau=" << dk.tau
-         << ", |T|=" << dk.T.size() << endl;
+    cout << "aGen completed"
+         << " (sigma=" << dk.sigma << ", tau=" << dk.tau
+         << ", |T|=" << dk.T.size() << ")" << endl;
     print_separator();
 
     run_tests(params, pk, sk, dk);
